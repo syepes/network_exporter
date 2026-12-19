@@ -55,10 +55,9 @@ targets:
     type: ICMP+MTR
 
   # TCP Port Check with custom source IP
-  # - name: cloudflare-dns-https
-  #   host: 1.1.1.1:443
-  #   source_ip: 192.168.1.1
-  #   type: TCP
+  - name: cloudflare-dns-https
+    host: one.one.one.one:443
+    type: MTR
 
   # HTTP Get Check
   - name: download-file-64M
@@ -79,7 +78,3 @@ targets:
   # - name: web-server-http
   #   host: example.com        # Uses tcp_port default (80)
   #   type: MTR
-
-  - name: cloudflare-dns-https
-    host: one.one.one.one:443
-    type: MTR
