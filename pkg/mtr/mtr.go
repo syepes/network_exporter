@@ -2,13 +2,32 @@ package mtr
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/syepes/network_exporter/pkg/common"
 	"github.com/syepes/network_exporter/pkg/icmp"
 	"github.com/syepes/network_exporter/pkg/tcp"
 )
+
+// reverseLookupTimeout bounds a single hop reverse DNS lookup so an
+// unresponsive resolver cannot stall a probe or a console print.
+const reverseLookupTimeout = 2 * time.Second
+
+// ReverseLookupAddr returns the first PTR name for addr without the trailing
+// dot. It returns "" when the lookup fails or has no result.
+func ReverseLookupAddr(addr string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), reverseLookupTimeout)
+	defer cancel()
+	names, err := net.DefaultResolver.LookupAddr(ctx, addr)
+	if err != nil || len(names) == 0 {
+		return ""
+	}
+	return strings.TrimSuffix(names[0], ".")
+}
 
 // Mtr Return traceroute object
 func Mtr(addr string, srcAddr string, maxHops int, firstTTL int, count int, timeout time.Duration, icmpID int, payloadSize int, protocol string, port string, ipv6 bool) (*MtrResult, error) {
@@ -70,7 +89,17 @@ func MtrString(addr string, srcAddr string, maxHops int, firstTTL int, count int
 				hopStr = ""
 			}
 
-			buffer.WriteString(fmt.Sprintf("%-3d %-48v  %10.1f%c  %10v  %10.2f  %10.2f  %10.2f  %10.2f\n", hop.TTL, hop.AddressTo, hop.Loss, '%', hop.Snt, common.Time2Float(hop.LastTime), common.Time2Float(hop.AvgTime), common.Time2Float(hop.BestTime), common.Time2Float(hop.WorstTime)))
+			// Show the hop like mtr -b: "name (ip)" when a name is known, else the IP.
+			hostStr := hop.AddressTo
+			name := hop.AddressName
+			if name == "" {
+				name = ReverseLookupAddr(hop.AddressTo)
+			}
+			if name != "" {
+				hostStr = fmt.Sprintf("%v (%v)", name, hop.AddressTo)
+			}
+
+			buffer.WriteString(fmt.Sprintf("%-3d %-48v  %10.1f%c  %10v  %10.2f  %10.2f  %10.2f  %10.2f\n", hop.TTL, hostStr, hop.Loss, '%', hop.Snt, common.Time2Float(hop.LastTime), common.Time2Float(hop.AvgTime), common.Time2Float(hop.BestTime), common.Time2Float(hop.WorstTime)))
 			lastHop = hop.TTL
 		} else {
 			if index != len(out.Hops)-1 {

@@ -13,7 +13,9 @@ import (
 )
 
 var (
-	mtrLabelNames  = []string{"name", "target", "ttl", "path"}
+	// path holds the hop IP address, path_name its reverse DNS name (empty when
+	// the hop has no PTR record).
+	mtrLabelNames  = []string{"name", "target", "ttl", "path", "path_name"}
 	mtrDesc        = prometheus.NewDesc("mtr_rtt_seconds", "Round Trip Time in seconds", append(mtrLabelNames, "type"), nil)
 	mtrSntDesc     = prometheus.NewDesc("mtr_rtt_snt_count", "Round Trip Send Package Total", append(mtrLabelNames, "type"), nil)
 	mtrSntFailDesc = prometheus.NewDesc("mtr_rtt_snt_fail_count", "Round Trip Send Package Fail Total", append(mtrLabelNames, "type"), nil)
@@ -133,40 +135,42 @@ func (p *MTR) Collect(ch chan<- prometheus.Metric) {
 		// hops metric uses the base [name, target] label set.
 		ch <- prometheus.MustNewConstMetric(descs.hops, prometheus.GaugeValue, float64(len(metric.Hops)), target, metric.DestAddr)
 
-		// rtt metrics share a single reused [name, target, ttl, path, type] slice;
-		// only the varying slots are overwritten per emission. MustNewConstMetric
-		// copies the label values synchronously, so reusing the backing array is
-		// safe and avoids reallocating it for every metric.
-		rttLabels := []string{target, metric.DestAddr, "", "", ""}
+		// rtt metrics share a single reused [name, target, ttl, path, path_name, type]
+		// slice; only the varying slots are overwritten per emission.
+		// MustNewConstMetric copies the label values synchronously, so reusing the
+		// backing array is safe and avoids reallocating it for every metric.
+		rttLabels := []string{target, metric.DestAddr, "", "", "", ""}
 		for _, hop := range metric.Hops {
 			rttLabels[2] = strconv.Itoa(hop.TTL)
 			rttLabels[3] = hop.AddressTo
-			rttLabels[4] = "last"
+			rttLabels[4] = hop.AddressName
+			rttLabels[5] = "last"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.LastTime.Seconds(), rttLabels...)
-			rttLabels[4] = "sum"
+			rttLabels[5] = "sum"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.SumTime.Seconds(), rttLabels...)
-			rttLabels[4] = "best"
+			rttLabels[5] = "best"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.BestTime.Seconds(), rttLabels...)
-			rttLabels[4] = "mean"
+			rttLabels[5] = "mean"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.AvgTime.Seconds(), rttLabels...)
-			rttLabels[4] = "worst"
+			rttLabels[5] = "worst"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.WorstTime.Seconds(), rttLabels...)
-			rttLabels[4] = "usd"
+			rttLabels[5] = "usd"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.UncorrectedSDTime.Seconds(), rttLabels...)
-			rttLabels[4] = "csd"
+			rttLabels[5] = "csd"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.CorrectedSDTime.Seconds(), rttLabels...)
-			rttLabels[4] = "range"
+			rttLabels[5] = "range"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.RangeTime.Seconds(), rttLabels...)
-			rttLabels[4] = "loss"
+			rttLabels[5] = "loss"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, float64(hop.Loss), rttLabels...)
 		}
 
-		// snt* metrics share a reused [name, target, ttl, path] slice.
-		sntLabels := []string{target, metric.DestAddr, "", ""}
+		// snt* metrics share a reused [name, target, ttl, path, path_name] slice.
+		sntLabels := []string{target, metric.DestAddr, "", "", ""}
 		for ttl, summary := range metric.HopSummaryMap {
 			ttlNum, _, _ := strings.Cut(ttl, "_")
 			sntLabels[2] = ttlNum
 			sntLabels[3] = summary.AddressTo
+			sntLabels[4] = summary.AddressName
 			ch <- prometheus.MustNewConstMetric(descs.snt, prometheus.CounterValue, float64(summary.Snt), sntLabels...)
 			ch <- prometheus.MustNewConstMetric(descs.sntFail, prometheus.CounterValue, float64(summary.SntFail), sntLabels...)
 			ch <- prometheus.MustNewConstMetric(descs.sntTime, prometheus.CounterValue, summary.SntTime.Seconds(), sntLabels...)

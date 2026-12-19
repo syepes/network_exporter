@@ -16,7 +16,7 @@ mtr:
   max-hops: 30
   count: 6
   payload_size: 56  # Optional: ICMP payload size in bytes (default: 56, range: 4-1472)
-  protocol: icmp    # Optional: Protocol for traceroute - "icmp" or "tcp" (default: icmp)
+  protocol: tcp    # Optional: Protocol for traceroute - "icmp" or "tcp" (default: icmp)
   tcp_port: 80      # Optional: Default port for TCP traceroute (default: 80)
 
 tcp:
@@ -55,10 +55,10 @@ targets:
     type: ICMP+MTR
 
   # TCP Port Check with custom source IP
-  - name: cloudflare-dns-https
-    host: 1.1.1.1:443
-    source_ip: 192.168.1.1
-    type: TCP
+  # - name: cloudflare-dns-https
+  #   host: 1.1.1.1:443
+  #   source_ip: 192.168.1.1
+  #   type: TCP
 
   # HTTP Get Check
   - name: download-file-64M
@@ -79,3 +79,7 @@ targets:
   # - name: web-server-http
   #   host: example.com        # Uses tcp_port default (80)
   #   type: MTR
+
+  - name: cloudflare-dns-https
+    host: one.one.one.one:443
+    type: MTR

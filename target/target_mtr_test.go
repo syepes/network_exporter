@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/syepes/network_exporter/pkg/common"
 	"github.com/syepes/network_exporter/pkg/mtr"
@@ -86,6 +87,49 @@ func newMergeTarget() *MTR {
 
 func hopResult(dst string, hops ...common.IcmpHop) *mtr.MtrResult {
 	return &mtr.MtrResult{DestAddr: dst, Hops: hops}
+}
+
+// TestResolveHopNamesCachesPerTarget verifies that each hop IP is looked up
+// once per TTL (not on every probe cycle), that the name is written to the hop,
+// and that a cached miss is not retried on the next cycle.
+func TestResolveHopNamesCachesPerTarget(t *testing.T) {
+	calls := map[string]int{}
+	tgt := &MTR{
+		result:      &mtr.MtrResult{HopSummaryMap: map[string]*common.IcmpSummary{}},
+		hopLastSeen: map[string]uint64{},
+		hopNameTTL:  time.Minute,
+		lookupHopName: func(ip string) string {
+			calls[ip]++
+			if ip == "10.0.0.1" {
+				return "hop1.example.net"
+			}
+			return ""
+		},
+	}
+
+	for i := 0; i < 3; i++ {
+		data := hopResult("10.0.0.9",
+			common.IcmpHop{TTL: 1, AddressTo: "10.0.0.1", Snt: 1},
+			common.IcmpHop{TTL: 2, AddressTo: "10.0.0.2", Snt: 1},
+		)
+		tgt.resolveHopNames(data)
+		tgt.Lock()
+		tgt.mergeHops(data)
+		tgt.Unlock()
+
+		if data.Hops[0].AddressName != "hop1.example.net" {
+			t.Fatalf("cycle %d: hop 1 name = %q", i, data.Hops[0].AddressName)
+		}
+		if data.Hops[1].AddressName != "" {
+			t.Fatalf("cycle %d: hop 2 name = %q, want empty", i, data.Hops[1].AddressName)
+		}
+	}
+	if calls["10.0.0.1"] != 1 || calls["10.0.0.2"] != 1 {
+		t.Fatalf("expected one lookup per IP, got %v", calls)
+	}
+	if s := tgt.result.HopSummaryMap["1_10.0.0.1"]; s == nil || s.AddressName != "hop1.example.net" {
+		t.Fatalf("summary name not propagated: %+v", s)
+	}
 }
 
 // TestMergeHopsAccumulatesMonotonically verifies that a hop seen every cycle has

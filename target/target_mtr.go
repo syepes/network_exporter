@@ -21,6 +21,22 @@ import (
 // monotonic; only hops absent for this many consecutive cycles are dropped.
 const hopRetentionCycles uint64 = 100
 
+// hopNameTTL is how long a hop's reverse DNS name is cached for a target. The
+// cache is per target, so the lookup runs once per hop IP per TTL, not on every
+// probe cycle.
+const hopNameTTL = 5 * time.Minute
+
+// hopNameMissTTL is the shorter cache time for an IP without a PTR name, so the
+// lookup is not retried every cycle but a new PTR record is seen soon.
+const hopNameMissTTL = 30 * time.Second
+
+// hopNameEntry is a cached reverse DNS result for one hop IP. An empty name is
+// a cached miss.
+type hopNameEntry struct {
+	name    string
+	expires time.Time
+}
+
 // MTR Object
 type MTR struct {
 	logger            *slog.Logger
@@ -45,8 +61,13 @@ type MTR struct {
 	// monotonic per-target probe-cycle counter, both guarded by the write lock.
 	hopLastSeen map[string]uint64
 	cycle       uint64
-	stop        chan struct{}
-	wg          sync.WaitGroup
+	// hopNames caches reverse DNS names per hop IP (see hopNameTTL). lookupHopName
+	// and hopNameTTL override the lookup and TTL in tests; both are optional.
+	hopNames      map[string]hopNameEntry
+	lookupHopName func(string) string
+	hopNameTTL    time.Duration
+	stop          chan struct{}
+	wg            sync.WaitGroup
 	sync.RWMutex
 }
 
@@ -140,6 +161,10 @@ func (t *MTR) mtr() {
 		t.logger.Error("MTR failed", "type", "MTR", "func", "mtr", "err", err)
 	}
 
+	// Fill hop names from the per-target cache before taking the write lock;
+	// network lookups run without any target lock held.
+	t.resolveHopNames(data)
+
 	t.Lock()
 	defer t.Unlock()
 	t.mergeHops(data)
@@ -149,6 +174,66 @@ func (t *MTR) mtr() {
 	// The Enabled guard inside logDebugResult skips the marshal entirely at the
 	// default Info level, which is where the per-cycle cost mattered.
 	logDebugResult(t.logger, "MTR result", "MTR", "mtr", t.result)
+}
+
+// resolveHopNames fills AddressName for each hop in data from the per-target
+// reverse DNS cache. Each unique IP is looked up at most once per TTL. Lookups
+// run without the target lock held.
+func (t *MTR) resolveHopNames(data *mtr.MtrResult) {
+	if data == nil || len(data.Hops) == 0 {
+		return
+	}
+	lookup := t.lookupHopName
+	if lookup == nil {
+		lookup = mtr.ReverseLookupAddr
+	}
+	ttl := t.hopNameTTL
+	if ttl <= 0 {
+		ttl = hopNameTTL
+	}
+	now := time.Now()
+
+	t.RLock()
+	names := make(map[string]string, len(data.Hops))
+	misses := make([]string, 0, len(data.Hops))
+	seen := make(map[string]struct{}, len(data.Hops))
+	for _, hop := range data.Hops {
+		ip := hop.AddressTo
+		if ip == "" {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		if e, ok := t.hopNames[ip]; ok && now.Before(e.expires) {
+			names[ip] = e.name
+			continue
+		}
+		misses = append(misses, ip)
+	}
+	t.RUnlock()
+
+	for _, ip := range misses {
+		name := lookup(ip)
+		names[ip] = name
+		entryTTL := ttl
+		if name == "" {
+			entryTTL = hopNameMissTTL
+		}
+		t.Lock()
+		if t.hopNames == nil {
+			t.hopNames = make(map[string]hopNameEntry)
+		}
+		t.hopNames[ip] = hopNameEntry{name: name, expires: time.Now().Add(entryTTL)}
+		t.Unlock()
+	}
+
+	for i := range data.Hops {
+		if name, ok := names[data.Hops[i].AddressTo]; ok {
+			data.Hops[i].AddressName = name
+		}
+	}
 }
 
 // mergeHops folds a fresh probe result into the target's cumulative
@@ -176,10 +261,18 @@ func (t *MTR) mergeHops(data *mtr.MtrResult) {
 		}
 		summary.AddressFrom = hop.AddressFrom
 		summary.AddressTo = hop.AddressTo
+		summary.AddressName = hop.AddressName
 		summary.Snt += hop.Snt
 		summary.SntTime += hop.SumTime
 		summary.SntFail += hop.SntFail
 		t.hopLastSeen[key] = t.cycle
+	}
+	// Drop expired name cache entries so hops that vanished cannot grow it forever.
+	now := time.Now()
+	for ip, entry := range t.hopNames {
+		if now.After(entry.expires) {
+			delete(t.hopNames, ip)
+		}
 	}
 	// seen <= cycle always holds, so the unsigned subtraction never underflows.
 	for key, seen := range t.hopLastSeen {

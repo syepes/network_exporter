@@ -51,6 +51,7 @@ type IcmpReturn struct {
 type IcmpSummary struct {
 	AddressFrom string        `json:"address_from"`
 	AddressTo   string        `json:"address_to"`
+	AddressName string        `json:"address_name"`
 	Snt         int           `json:"snt"`
 	SntFail     int           `json:"snt_fail"`
 	SntTime     time.Duration `json:"snt_time"`
@@ -61,6 +62,7 @@ type IcmpHop struct {
 	Success           bool          `json:"success"`
 	AddressFrom       string        `json:"address_from"`
 	AddressTo         string        `json:"address_to"`
+	AddressName       string        `json:"address_name"`
 	N                 int           `json:"n"`
 	TTL               int           `json:"ttl"`
 	Snt               int           `json:"snt"`
