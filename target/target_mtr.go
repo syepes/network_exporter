@@ -2,6 +2,7 @@ package target
 
 import (
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"sync"
@@ -52,6 +53,8 @@ type MTR struct {
 	payloadSize       int
 	protocol          string
 	port              string
+	reverseDNS        bool
+	asnLookup         bool
 	ipv6              bool
 	maxConcurrentJobs int
 	labels            map[string]string
@@ -61,10 +64,12 @@ type MTR struct {
 	// monotonic per-target probe-cycle counter, both guarded by the write lock.
 	hopLastSeen map[string]uint64
 	cycle       uint64
-	// hopNames caches reverse DNS names per hop IP (see hopNameTTL). lookupHopName
-	// and hopNameTTL override the lookup and TTL in tests; both are optional.
+	// hopNames and hopASNs cache reverse DNS names and ASNs per hop IP (see
+	// hopNameTTL). lookupHopName, lookupHopASN, and hopNameTTL are optional test overrides.
 	hopNames      map[string]hopNameEntry
+	hopASNs       map[string]hopNameEntry
 	lookupHopName func(string) string
+	lookupHopASN  func(string) string
 	hopNameTTL    time.Duration
 	stop          chan struct{}
 	wg            sync.WaitGroup
@@ -72,7 +77,7 @@ type MTR struct {
 }
 
 // NewMTR starts a new monitoring goroutine
-func NewMTR(logger *slog.Logger, icmpID *common.IcmpID, startupDelay time.Duration, name string, host string, srcAddr string, interval time.Duration, timeout time.Duration, maxHops int, firstTTL int, count int, payloadSize int, protocol string, port string, labels map[string]string, ipv6 bool, maxConcurrentJobs int) (*MTR, error) {
+func NewMTR(logger *slog.Logger, icmpID *common.IcmpID, startupDelay time.Duration, name string, host string, srcAddr string, interval time.Duration, timeout time.Duration, maxHops int, firstTTL int, count int, payloadSize int, protocol string, port string, labels map[string]string, ipv6 bool, maxConcurrentJobs int, reverseDNS bool, asnLookup bool) (*MTR, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
@@ -90,6 +95,8 @@ func NewMTR(logger *slog.Logger, icmpID *common.IcmpID, startupDelay time.Durati
 		payloadSize:       payloadSize,
 		protocol:          protocol,
 		port:              port,
+		reverseDNS:        reverseDNS,
+		asnLookup:         asnLookup,
 		ipv6:              ipv6,
 		maxConcurrentJobs: maxConcurrentJobs,
 		labels:            labels,
@@ -161,9 +168,10 @@ func (t *MTR) mtr() {
 		t.logger.Error("MTR failed", "type", "MTR", "func", "mtr", "err", err)
 	}
 
-	// Fill hop names from the per-target cache before taking the write lock;
+	// Fill hop names and ASNs from per-target caches before taking the write lock;
 	// network lookups run without any target lock held.
 	t.resolveHopNames(data)
+	t.resolveHopASNs(data)
 
 	t.Lock()
 	defer t.Unlock()
@@ -176,17 +184,9 @@ func (t *MTR) mtr() {
 	logDebugResult(t.logger, "MTR result", "MTR", "mtr", t.result)
 }
 
-// resolveHopNames fills AddressName for each hop in data from the per-target
-// reverse DNS cache. Each unique IP is looked up at most once per TTL. Lookups
-// run without the target lock held.
-func (t *MTR) resolveHopNames(data *mtr.MtrResult) {
-	if data == nil || len(data.Hops) == 0 {
-		return
-	}
-	lookup := t.lookupHopName
-	if lookup == nil {
-		lookup = mtr.ReverseLookupAddr
-	}
+// resolveCached looks up each unique valid hop IP against cache, running lookup
+// without the target lock held on cache misses.
+func (t *MTR) resolveCached(data *mtr.MtrResult, cache *map[string]hopNameEntry, lookup func(string) string) map[string]string {
 	ttl := t.hopNameTTL
 	if ttl <= 0 {
 		ttl = hopNameTTL
@@ -194,20 +194,20 @@ func (t *MTR) resolveHopNames(data *mtr.MtrResult) {
 	now := time.Now()
 
 	t.RLock()
-	names := make(map[string]string, len(data.Hops))
+	vals := make(map[string]string, len(data.Hops))
 	misses := make([]string, 0, len(data.Hops))
 	seen := make(map[string]struct{}, len(data.Hops))
 	for _, hop := range data.Hops {
 		ip := hop.AddressTo
-		if ip == "" {
+		if ip == "" || net.ParseIP(ip) == nil {
 			continue
 		}
 		if _, ok := seen[ip]; ok {
 			continue
 		}
 		seen[ip] = struct{}{}
-		if e, ok := t.hopNames[ip]; ok && now.Before(e.expires) {
-			names[ip] = e.name
+		if e, ok := (*cache)[ip]; ok && now.Before(e.expires) {
+			vals[ip] = e.name
 			continue
 		}
 		misses = append(misses, ip)
@@ -215,23 +215,55 @@ func (t *MTR) resolveHopNames(data *mtr.MtrResult) {
 	t.RUnlock()
 
 	for _, ip := range misses {
-		name := lookup(ip)
-		names[ip] = name
+		val := lookup(ip)
+		vals[ip] = val
 		entryTTL := ttl
-		if name == "" {
+		if val == "" {
 			entryTTL = hopNameMissTTL
 		}
 		t.Lock()
-		if t.hopNames == nil {
-			t.hopNames = make(map[string]hopNameEntry)
+		if *cache == nil {
+			*cache = make(map[string]hopNameEntry)
 		}
-		t.hopNames[ip] = hopNameEntry{name: name, expires: time.Now().Add(entryTTL)}
+		(*cache)[ip] = hopNameEntry{name: val, expires: time.Now().Add(entryTTL)}
 		t.Unlock()
 	}
 
+	return vals
+}
+
+// resolveHopNames fills AddressName for each hop in data from the per-target
+// reverse DNS cache. Each unique IP is looked up at most once per TTL. Lookups
+// run without the target lock held.
+func (t *MTR) resolveHopNames(data *mtr.MtrResult) {
+	if !t.reverseDNS || data == nil || len(data.Hops) == 0 {
+		return
+	}
+	lookup := t.lookupHopName
+	if lookup == nil {
+		lookup = mtr.ReverseLookupAddr
+	}
+	names := t.resolveCached(data, &t.hopNames, lookup)
 	for i := range data.Hops {
 		if name, ok := names[data.Hops[i].AddressTo]; ok {
 			data.Hops[i].AddressName = name
+		}
+	}
+}
+
+// resolveHopASNs fills ASN for each hop in data from the per-target ASN cache.
+func (t *MTR) resolveHopASNs(data *mtr.MtrResult) {
+	if !t.asnLookup || data == nil || len(data.Hops) == 0 {
+		return
+	}
+	lookup := t.lookupHopASN
+	if lookup == nil {
+		lookup = mtr.LookupASN
+	}
+	asns := t.resolveCached(data, &t.hopASNs, lookup)
+	for i := range data.Hops {
+		if asn, ok := asns[data.Hops[i].AddressTo]; ok {
+			data.Hops[i].ASN = asn
 		}
 	}
 }
@@ -262,16 +294,22 @@ func (t *MTR) mergeHops(data *mtr.MtrResult) {
 		summary.AddressFrom = hop.AddressFrom
 		summary.AddressTo = hop.AddressTo
 		summary.AddressName = hop.AddressName
+		summary.ASN = hop.ASN
 		summary.Snt += hop.Snt
 		summary.SntTime += hop.SumTime
 		summary.SntFail += hop.SntFail
 		t.hopLastSeen[key] = t.cycle
 	}
-	// Drop expired name cache entries so hops that vanished cannot grow it forever.
+	// Drop expired cache entries so hops that vanished cannot grow them forever.
 	now := time.Now()
 	for ip, entry := range t.hopNames {
 		if now.After(entry.expires) {
 			delete(t.hopNames, ip)
+		}
+	}
+	for ip, entry := range t.hopASNs {
+		if now.After(entry.expires) {
+			delete(t.hopASNs, ip)
 		}
 	}
 	// seen <= cycle always holds, so the unsigned subtraction never underflows.

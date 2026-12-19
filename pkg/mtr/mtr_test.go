@@ -129,3 +129,26 @@ func TestAggregateHops(t *testing.T) {
 		}
 	})
 }
+
+func TestASNHelpers(t *testing.T) {
+	if got := asnQueryDomain("8.8.4.4"); got != "4.4.8.8.origin.asn.cymru.com" {
+		t.Fatalf("IPv4 query = %q", got)
+	}
+	if got := asnQueryDomain("2001:4860:4860::8888"); got != "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.origin6.asn.cymru.com" {
+		t.Fatalf("IPv6 query = %q", got)
+	}
+	for _, skip := range []string{"", "unknown", "127.0.0.1", "10.0.0.1", "192.168.1.1", "fe80::1"} {
+		if got := asnQueryDomain(skip); got != "" {
+			t.Fatalf("asnQueryDomain(%q) = %q, want empty", skip, got)
+		}
+	}
+	if got := parseASNTXT("15169 | 8.8.8.0/24 | US | arin | 1992-12-01"); got != "AS15169" {
+		t.Fatalf("parseASNTXT single = %q", got)
+	}
+	if got := parseASNTXT("12345 67890 | 198.51.100.0/24 | US | arin | 2020-01-01"); got != "AS12345" {
+		t.Fatalf("parseASNTXT multi-origin = %q", got)
+	}
+	if got := parseASNTXT(""); got != "" {
+		t.Fatalf("parseASNTXT empty = %q", got)
+	}
+}

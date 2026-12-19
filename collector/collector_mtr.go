@@ -13,14 +13,6 @@ import (
 )
 
 var (
-	// path holds the hop IP address, path_name its reverse DNS name (empty when
-	// the hop has no PTR record).
-	mtrLabelNames  = []string{"name", "target", "ttl", "path", "path_name"}
-	mtrDesc        = prometheus.NewDesc("mtr_rtt_seconds", "Round Trip Time in seconds", append(mtrLabelNames, "type"), nil)
-	mtrSntDesc     = prometheus.NewDesc("mtr_rtt_snt_count", "Round Trip Send Package Total", append(mtrLabelNames, "type"), nil)
-	mtrSntFailDesc = prometheus.NewDesc("mtr_rtt_snt_fail_count", "Round Trip Send Package Fail Total", append(mtrLabelNames, "type"), nil)
-	mtrSntTimeDesc = prometheus.NewDesc("mtr_rtt_snt_seconds", "Round Trip Send Package Time Total", append(mtrLabelNames, "type"), nil)
-	mtrHopsDesc    = prometheus.NewDesc("mtr_hops", "Number of route hops", []string{"name", "target"}, nil)
 	mtrTargetsDesc = prometheus.NewDesc("mtr_targets", "Number of active targets", nil, nil)
 	mtrStateDesc   = prometheus.NewDesc("mtr_up", "Exporter state", nil, nil)
 	mtrMutex       = &sync.Mutex{}
@@ -47,8 +39,26 @@ type mtrDescCacheEntry struct {
 	descs  *mtrDescriptorSet
 }
 
+func newMTRDescriptors(labels prometheus.Labels, reverseDNS bool, asnLookup bool) *mtrDescriptorSet {
+	sntLabels := []string{"name", "target", "ttl", "path"}
+	if reverseDNS {
+		sntLabels = append(sntLabels, "path_name")
+	}
+	if asnLookup {
+		sntLabels = append(sntLabels, "path_asn")
+	}
+	rttLabels := append(append([]string(nil), sntLabels...), "type")
+	return &mtrDescriptorSet{
+		rtt:     prometheus.NewDesc("mtr_rtt_seconds", "Round Trip Time in seconds", rttLabels, labels),
+		hops:    prometheus.NewDesc("mtr_hops", "Number of route hops", []string{"name", "target"}, labels),
+		snt:     prometheus.NewDesc("mtr_rtt_snt_count", "Round Trip Send Package Total", sntLabels, labels),
+		sntFail: prometheus.NewDesc("mtr_rtt_snt_fail_count", "Round Trip Send Package Fail Total", sntLabels, labels),
+		sntTime: prometheus.NewDesc("mtr_rtt_snt_seconds", "Round Trip Send Package Time Total", sntLabels, labels),
+	}
+}
+
 // getMTRDescriptors returns cached or creates new descriptors for a target.
-func getMTRDescriptors(name string, labels prometheus.Labels) *mtrDescriptorSet {
+func getMTRDescriptors(name string, labels prometheus.Labels, reverseDNS bool, asnLookup bool) *mtrDescriptorSet {
 	mtrDescCacheMutex.RLock()
 	if e, ok := mtrDescCache[name]; ok && labelsEqual(e.labels, labels) {
 		mtrDescCacheMutex.RUnlock()
@@ -63,13 +73,7 @@ func getMTRDescriptors(name string, labels prometheus.Labels) *mtrDescriptorSet 
 		return e.descs
 	}
 
-	descSet := &mtrDescriptorSet{
-		rtt:     prometheus.NewDesc("mtr_rtt_seconds", "Round Trip Time in seconds", append(mtrLabelNames, "type"), labels),
-		hops:    prometheus.NewDesc("mtr_hops", "Number of route hops", []string{"name", "target"}, labels),
-		snt:     prometheus.NewDesc("mtr_rtt_snt_count", "Round Trip Send Package Total", mtrLabelNames, labels),
-		sntFail: prometheus.NewDesc("mtr_rtt_snt_fail_count", "Round Trip Send Package Fail Total", mtrLabelNames, labels),
-		sntTime: prometheus.NewDesc("mtr_rtt_snt_seconds", "Round Trip Send Package Time Total", mtrLabelNames, labels),
-	}
+	descSet := newMTRDescriptors(labels, reverseDNS, asnLookup)
 	mtrDescCache[name] = &mtrDescCacheEntry{labels: labels, descs: descSet}
 	return descSet
 }
@@ -84,6 +88,8 @@ func evictMTRDescriptors(active map[string]struct{}) {
 // MtrMonitor is the subset of *monitor.MTR that the collector depends on.
 type MtrMonitor interface {
 	Snapshot() common.Snapshot[mtr.MtrResult]
+	ReverseDNS() bool
+	ASNLookup() bool
 }
 
 // MTR prom
@@ -95,8 +101,9 @@ type MTR struct {
 
 // Describe prom
 func (p *MTR) Describe(ch chan<- *prometheus.Desc) {
-	ch <- mtrDesc
-	ch <- mtrHopsDesc
+	descs := newMTRDescriptors(nil, p.Monitor.ReverseDNS(), p.Monitor.ASNLookup())
+	ch <- descs.rtt
+	ch <- descs.hops
 	ch <- mtrTargetsDesc
 	ch <- mtrStateDesc
 }
@@ -129,48 +136,69 @@ func (p *MTR) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(mtrStateDesc, prometheus.GaugeValue, 0)
 	}
 
+	reverseDNS := p.Monitor.ReverseDNS()
+	asnLookup := p.Monitor.ASNLookup()
 	for target, metric := range metrics {
-		descs := getMTRDescriptors(target, prometheus.Labels(labels[target]))
+		descs := getMTRDescriptors(target, prometheus.Labels(labels[target]), reverseDNS, asnLookup)
 
 		// hops metric uses the base [name, target] label set.
 		ch <- prometheus.MustNewConstMetric(descs.hops, prometheus.GaugeValue, float64(len(metric.Hops)), target, metric.DestAddr)
 
-		// rtt metrics share a single reused [name, target, ttl, path, path_name, type]
-		// slice; only the varying slots are overwritten per emission.
-		// MustNewConstMetric copies the label values synchronously, so reusing the
-		// backing array is safe and avoids reallocating it for every metric.
-		rttLabels := []string{target, metric.DestAddr, "", "", "", ""}
+		// snt* and rtt metrics share reused label slices; only the varying slots
+		// are overwritten per emission. MustNewConstMetric copies the label values
+		// synchronously, so reusing the backing arrays is safe.
+		sntLabels := []string{target, metric.DestAddr, "", ""}
+		nameIdx, asnIdx := -1, -1
+		if reverseDNS {
+			nameIdx = len(sntLabels)
+			sntLabels = append(sntLabels, "")
+		}
+		if asnLookup {
+			asnIdx = len(sntLabels)
+			sntLabels = append(sntLabels, "")
+		}
+		rttLabels := append(append([]string(nil), sntLabels...), "")
+		typeIdx := len(rttLabels) - 1
+
 		for _, hop := range metric.Hops {
 			rttLabels[2] = strconv.Itoa(hop.TTL)
 			rttLabels[3] = hop.AddressTo
-			rttLabels[4] = hop.AddressName
-			rttLabels[5] = "last"
+			if nameIdx >= 0 {
+				rttLabels[nameIdx] = hop.AddressName
+			}
+			if asnIdx >= 0 {
+				rttLabels[asnIdx] = hop.ASN
+			}
+			rttLabels[typeIdx] = "last"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.LastTime.Seconds(), rttLabels...)
-			rttLabels[5] = "sum"
+			rttLabels[typeIdx] = "sum"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.SumTime.Seconds(), rttLabels...)
-			rttLabels[5] = "best"
+			rttLabels[typeIdx] = "best"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.BestTime.Seconds(), rttLabels...)
-			rttLabels[5] = "mean"
+			rttLabels[typeIdx] = "mean"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.AvgTime.Seconds(), rttLabels...)
-			rttLabels[5] = "worst"
+			rttLabels[typeIdx] = "worst"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.WorstTime.Seconds(), rttLabels...)
-			rttLabels[5] = "usd"
+			rttLabels[typeIdx] = "usd"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.UncorrectedSDTime.Seconds(), rttLabels...)
-			rttLabels[5] = "csd"
+			rttLabels[typeIdx] = "csd"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.CorrectedSDTime.Seconds(), rttLabels...)
-			rttLabels[5] = "range"
+			rttLabels[typeIdx] = "range"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, hop.RangeTime.Seconds(), rttLabels...)
-			rttLabels[5] = "loss"
+			rttLabels[typeIdx] = "loss"
 			ch <- prometheus.MustNewConstMetric(descs.rtt, prometheus.GaugeValue, float64(hop.Loss), rttLabels...)
 		}
 
-		// snt* metrics share a reused [name, target, ttl, path, path_name] slice.
-		sntLabels := []string{target, metric.DestAddr, "", "", ""}
 		for ttl, summary := range metric.HopSummaryMap {
 			ttlNum, _, _ := strings.Cut(ttl, "_")
 			sntLabels[2] = ttlNum
 			sntLabels[3] = summary.AddressTo
-			sntLabels[4] = summary.AddressName
+			if nameIdx >= 0 {
+				sntLabels[nameIdx] = summary.AddressName
+			}
+			if asnIdx >= 0 {
+				sntLabels[asnIdx] = summary.ASN
+			}
 			ch <- prometheus.MustNewConstMetric(descs.snt, prometheus.CounterValue, float64(summary.Snt), sntLabels...)
 			ch <- prometheus.MustNewConstMetric(descs.sntFail, prometheus.CounterValue, float64(summary.SntFail), sntLabels...)
 			ch <- prometheus.MustNewConstMetric(descs.sntTime, prometheus.CounterValue, summary.SntTime.Seconds(), sntLabels...)

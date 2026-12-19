@@ -29,6 +29,8 @@ type MTR struct {
 	payloadSize       int
 	protocol          string
 	tcpPort           string
+	reverseDNS        bool
+	asnLookup         bool
 	ipv6              bool
 	maxConcurrentJobs int
 	targets           map[string]*target.MTR
@@ -53,10 +55,22 @@ func NewMTR(logger *slog.Logger, sc *config.SafeConfig, resolver *config.Resolve
 		payloadSize:       sc.Cfg.MTR.PayloadSize,
 		protocol:          sc.Cfg.MTR.Protocol,
 		tcpPort:           sc.Cfg.MTR.TcpPort,
+		reverseDNS:        sc.Cfg.MTR.ReverseDNS,
+		asnLookup:         sc.Cfg.MTR.ASNLookup,
 		ipv6:              ipv6,
 		maxConcurrentJobs: maxConcurrentJobs,
 		targets:           make(map[string]*target.MTR),
 	}
+}
+
+// ReverseDNS reports whether the collector should include the path_name label.
+func (p *MTR) ReverseDNS() bool {
+	return p.reverseDNS
+}
+
+// ASNLookup reports whether the collector should include the path_asn label.
+func (p *MTR) ASNLookup() bool {
+	return p.asnLookup
 }
 
 // Stop brings the monitoring gracefully to a halt
@@ -135,7 +149,7 @@ func (p *MTR) AddTargetDelayed(name string, host string, srcAddr string, labels 
 		return err
 	}
 
-	target, err := target.NewMTR(p.logger, p.icmpID, startupDelay, name, ipAddrs[0], srcAddr, p.interval, p.timeout, p.maxHops, p.firstTTL, p.count, p.payloadSize, p.protocol, targetPort, labels, p.ipv6, p.maxConcurrentJobs)
+	target, err := target.NewMTR(p.logger, p.icmpID, startupDelay, name, ipAddrs[0], srcAddr, p.interval, p.timeout, p.maxHops, p.firstTTL, p.count, p.payloadSize, p.protocol, targetPort, labels, p.ipv6, p.maxConcurrentJobs, p.reverseDNS, p.asnLookup)
 	if err != nil {
 		return err
 	}

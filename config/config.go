@@ -50,6 +50,8 @@ type MTR struct {
 	PayloadSize int      `yaml:"payload_size" json:"payload_size" default:"56"`
 	Protocol    string   `yaml:"protocol" json:"protocol" default:"icmp"`
 	TcpPort     string   `yaml:"tcp_port" json:"tcp_port" default:"80"`
+	ReverseDNS  bool     `yaml:"reverse_dns" json:"reverse_dns"`
+	ASNLookup   bool     `yaml:"asn_lookup" json:"asn_lookup"`
 }
 
 type ICMP struct {
