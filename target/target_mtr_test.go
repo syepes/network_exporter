@@ -89,128 +89,80 @@ func hopResult(dst string, hops ...common.IcmpHop) *mtr.MtrResult {
 	return &mtr.MtrResult{DestAddr: dst, Hops: hops}
 }
 
-// TestResolveHopNamesCachesPerTarget verifies that each hop IP is looked up
-// once per TTL (not on every probe cycle), that the name is written to the hop,
-// that non-IP hops and disabled reverseDNS skip lookups, and that a cached miss
-// is not retried on the next cycle.
-func TestResolveHopNamesCachesPerTarget(t *testing.T) {
-	calls := map[string]int{}
+func TestResolveHopsCachesPerTarget(t *testing.T) {
+	nameCalls := map[string]int{}
+	asnCalls := map[string]int{}
+	lookupName := func(ip string) string {
+		nameCalls[ip]++
+		if ip == "8.8.8.8" {
+			return "dns.google"
+		}
+		return ""
+	}
+	lookupASN := func(ip string) string {
+		asnCalls[ip]++
+		if ip == "8.8.8.8" {
+			return "AS15169"
+		}
+		return ""
+	}
+
 	tgt := &MTR{
 		reverseDNS:  true,
-		result:      &mtr.MtrResult{HopSummaryMap: map[string]*common.IcmpSummary{}},
-		hopLastSeen: map[string]uint64{},
-		hopNameTTL:  time.Minute,
-		lookupHopName: func(ip string) string {
-			calls[ip]++
-			if ip == "10.0.0.1" {
-				return "hop1.example.net"
-			}
-			return ""
-		},
-	}
-
-	for i := 0; i < 3; i++ {
-		data := hopResult("10.0.0.9",
-			common.IcmpHop{TTL: 1, AddressTo: "10.0.0.1", Snt: 1},
-			common.IcmpHop{TTL: 2, AddressTo: "10.0.0.2", Snt: 1},
-			common.IcmpHop{TTL: 3, AddressTo: "unknown", Snt: 1},
-		)
-		tgt.resolveHopNames(data)
-		tgt.Lock()
-		tgt.mergeHops(data)
-		tgt.Unlock()
-
-		if data.Hops[0].AddressName != "hop1.example.net" {
-			t.Fatalf("cycle %d: hop 1 name = %q", i, data.Hops[0].AddressName)
-		}
-		if data.Hops[1].AddressName != "" {
-			t.Fatalf("cycle %d: hop 2 name = %q, want empty", i, data.Hops[1].AddressName)
-		}
-		if data.Hops[2].AddressName != "" {
-			t.Fatalf("cycle %d: unknown hop name = %q, want empty", i, data.Hops[2].AddressName)
-		}
-	}
-	if calls["10.0.0.1"] != 1 || calls["10.0.0.2"] != 1 || calls["unknown"] != 0 {
-		t.Fatalf("expected one lookup per valid IP and zero for unknown, got %v", calls)
-	}
-	if s := tgt.result.HopSummaryMap["1_10.0.0.1"]; s == nil || s.AddressName != "hop1.example.net" {
-		t.Fatalf("summary name not propagated: %+v", s)
-	}
-
-	disabled := &MTR{
-		reverseDNS: false,
-		lookupHopName: func(ip string) string {
-			t.Fatalf("unexpected reverse DNS lookup for %q when disabled", ip)
-			return ""
-		},
-	}
-	disabled.resolveHopNames(hopResult("10.0.0.9", common.IcmpHop{TTL: 1, AddressTo: "10.0.0.1", Snt: 1}))
-}
-
-func TestResolveHopASNsCachesPerTarget(t *testing.T) {
-	calls := map[string]int{}
-	tgt := &MTR{
 		asnLookup:   true,
 		result:      &mtr.MtrResult{HopSummaryMap: map[string]*common.IcmpSummary{}},
 		hopLastSeen: map[string]uint64{},
-		hopNameTTL:  time.Minute,
-		lookupHopASN: func(ip string) string {
-			calls[ip]++
-			if ip == "8.8.8.8" {
-				return "AS15169"
-			}
-			return ""
-		},
 	}
 
 	for i := 0; i < 3; i++ {
 		data := hopResult("8.8.8.8",
 			common.IcmpHop{TTL: 1, AddressTo: "8.8.8.8", Snt: 1},
-			common.IcmpHop{TTL: 2, AddressTo: "unknown", Snt: 1},
+			common.IcmpHop{TTL: 2, AddressTo: "10.0.0.2", Snt: 1},
+			common.IcmpHop{TTL: 3, AddressTo: "unknown", Snt: 1},
 		)
-		tgt.resolveHopASNs(data)
+		tgt.resolveHops(data, time.Minute, lookupName, lookupASN)
 		tgt.Lock()
 		tgt.mergeHops(data)
 		tgt.Unlock()
 
-		if data.Hops[0].ASN != "AS15169" || data.Hops[1].ASN != "" {
-			t.Fatalf("cycle %d: unexpected ASNs %+v", i, data.Hops)
+		if data.Hops[0].AddressName != "dns.google" || data.Hops[0].ASN != "AS15169" {
+			t.Fatalf("cycle %d: hop 1 = %+v", i, data.Hops[0])
+		}
+		if data.Hops[1].AddressName != "" || data.Hops[1].ASN != "" || data.Hops[2].AddressName != "" || data.Hops[2].ASN != "" {
+			t.Fatalf("cycle %d: unexpected miss/unknown values: %+v", i, data.Hops[1:])
 		}
 	}
-	if calls["8.8.8.8"] != 1 || calls["unknown"] != 0 {
-		t.Fatalf("expected one lookup for valid IP and zero for unknown, got %v", calls)
+	if nameCalls["8.8.8.8"] != 1 || nameCalls["10.0.0.2"] != 1 || nameCalls["unknown"] != 0 {
+		t.Fatalf("unexpected reverse DNS call counts: %v", nameCalls)
 	}
-	if s := tgt.result.HopSummaryMap["1_8.8.8.8"]; s == nil || s.ASN != "AS15169" {
-		t.Fatalf("summary ASN not propagated: %+v", s)
+	if asnCalls["8.8.8.8"] != 1 || asnCalls["10.0.0.2"] != 1 || asnCalls["unknown"] != 0 {
+		t.Fatalf("unexpected ASN call counts: %v", asnCalls)
+	}
+	if s := tgt.result.HopSummaryMap["1_8.8.8.8"]; s == nil || s.AddressName != "dns.google" || s.ASN != "AS15169" {
+		t.Fatalf("summary metadata not propagated: %+v", s)
 	}
 
-	disabled := &MTR{
-		asnLookup: false,
-		lookupHopASN: func(ip string) string {
-			t.Fatalf("unexpected ASN lookup for %q when disabled", ip)
-			return ""
-		},
+	unexpected := func(ip string) string {
+		t.Fatalf("unexpected lookup for %q when disabled", ip)
+		return ""
 	}
-	disabled.resolveHopASNs(hopResult("8.8.8.8", common.IcmpHop{TTL: 1, AddressTo: "8.8.8.8", Snt: 1}))
+	(&MTR{}).resolveHops(hopResult("8.8.8.8", common.IcmpHop{TTL: 1, AddressTo: "8.8.8.8"}), time.Minute, unexpected, unexpected)
+	(&MTR{reverseDNS: true}).resolveHops(hopResult("8.8.8.8", common.IcmpHop{TTL: 1, AddressTo: "8.8.8.8"}), time.Minute, lookupName, unexpected)
+	(&MTR{asnLookup: true}).resolveHops(hopResult("8.8.8.8", common.IcmpHop{TTL: 1, AddressTo: "8.8.8.8"}), time.Minute, unexpected, lookupASN)
 }
 
-// TestResolveHopNamesConcurrent exercises overlapping probe goroutines
-// (resolveHopNames + mergeHops with short TTL expiry) alongside concurrent
-// Compute() snapshots to catch any data races on hopNames or result.
-func TestResolveHopNamesConcurrent(t *testing.T) {
+// TestResolveHopsConcurrent exercises overlapping probe goroutines
+// (resolveHops + mergeHops with short TTL expiry) alongside concurrent
+// Compute() snapshots to catch any data races on hop caches or result.
+func TestResolveHopsConcurrent(t *testing.T) {
 	tgt := &MTR{
 		reverseDNS:  true,
 		asnLookup:   true,
 		result:      &mtr.MtrResult{HopSummaryMap: map[string]*common.IcmpSummary{}},
 		hopLastSeen: map[string]uint64{},
-		hopNameTTL:  time.Millisecond,
-		lookupHopName: func(ip string) string {
-			return "host-" + ip
-		},
-		lookupHopASN: func(ip string) string {
-			return "AS64512"
-		},
 	}
+	lookupName := func(ip string) string { return "host-" + ip }
+	lookupASN := func(string) string { return "AS64512" }
 
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
@@ -220,8 +172,7 @@ func TestResolveHopNamesConcurrent(t *testing.T) {
 			for i := 0; i < 100; i++ {
 				ip := "10.0.0." + strconv.Itoa((id+i)%8+1)
 				data := hopResult("10.0.0.9", common.IcmpHop{TTL: 1, AddressTo: ip, Snt: 1})
-				tgt.resolveHopNames(data)
-				tgt.resolveHopASNs(data)
+				tgt.resolveHops(data, time.Millisecond, lookupName, lookupASN)
 				tgt.Lock()
 				tgt.mergeHops(data)
 				tgt.Unlock()
