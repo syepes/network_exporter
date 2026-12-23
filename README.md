@@ -210,6 +210,8 @@ Each metric contains the below labels and additionally the ones added in the con
 - `port` (TCP: The target TCP Port)
 - `ttl` (MTR: Time to live)
 - `path` (MTR: Traceroute IP)
+- `path_name` (MTR: Reverse DNS name, only when `mtr.reverse_dns` is enabled)
+- `path_asn` (MTR: Origin ASN, only when `mtr.asn_lookup` is enabled)
 
 ## Building and running the software
 
@@ -355,6 +357,8 @@ mtr:
   payload_size: 56  # Optional, ICMP payload size in bytes (default: 56)
   protocol: icmp    # Optional, Protocol to use: "icmp" or "tcp" (default: "icmp")
   tcp_port: 80      # Optional, Default port for TCP traceroute (default: "80")
+  reverse_dns: false # Optional, add path_name to hop metrics (default: false)
+  asn_lookup: false  # Optional, add path_asn to hop metrics (default: false)
 
 tcp:
   interval: 3s

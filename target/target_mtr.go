@@ -2,6 +2,7 @@ package target
 
 import (
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"sync"
@@ -21,6 +22,16 @@ import (
 // monotonic; only hops absent for this many consecutive cycles are dropped.
 const hopRetentionCycles uint64 = 100
 
+const (
+	hopCacheTTL     = 5 * time.Minute
+	hopCacheMissTTL = 30 * time.Second
+)
+
+type hopCacheEntry struct {
+	val     string
+	expires time.Time
+}
+
 // MTR Object
 type MTR struct {
 	logger            *slog.Logger
@@ -36,6 +47,8 @@ type MTR struct {
 	payloadSize       int
 	protocol          string
 	port              string
+	reverseDNS        bool
+	asnLookup         bool
 	ipv6              bool
 	maxConcurrentJobs int
 	labels            map[string]string
@@ -45,13 +58,15 @@ type MTR struct {
 	// monotonic per-target probe-cycle counter, both guarded by the write lock.
 	hopLastSeen map[string]uint64
 	cycle       uint64
+	hopNames    map[string]hopCacheEntry
+	hopASNs     map[string]hopCacheEntry
 	stop        chan struct{}
 	wg          sync.WaitGroup
 	sync.RWMutex
 }
 
 // NewMTR starts a new monitoring goroutine
-func NewMTR(logger *slog.Logger, icmpID *common.IcmpID, startupDelay time.Duration, name string, host string, srcAddr string, interval time.Duration, timeout time.Duration, maxHops int, firstTTL int, count int, payloadSize int, protocol string, port string, labels map[string]string, ipv6 bool, maxConcurrentJobs int) (*MTR, error) {
+func NewMTR(logger *slog.Logger, icmpID *common.IcmpID, startupDelay time.Duration, name string, host string, srcAddr string, interval time.Duration, timeout time.Duration, maxHops int, firstTTL int, count int, payloadSize int, protocol string, port string, labels map[string]string, ipv6 bool, maxConcurrentJobs int, reverseDNS bool, asnLookup bool) (*MTR, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
@@ -69,6 +84,8 @@ func NewMTR(logger *slog.Logger, icmpID *common.IcmpID, startupDelay time.Durati
 		payloadSize:       payloadSize,
 		protocol:          protocol,
 		port:              port,
+		reverseDNS:        reverseDNS,
+		asnLookup:         asnLookup,
 		ipv6:              ipv6,
 		maxConcurrentJobs: maxConcurrentJobs,
 		labels:            labels,
@@ -140,6 +157,8 @@ func (t *MTR) mtr() {
 		t.logger.Error("MTR failed", "type", "MTR", "func", "mtr", "err", err)
 	}
 
+	t.resolveHops(data, hopCacheTTL, mtr.ReverseLookupAddr, mtr.LookupASN)
+
 	t.Lock()
 	defer t.Unlock()
 	t.mergeHops(data)
@@ -149,6 +168,44 @@ func (t *MTR) mtr() {
 	// The Enabled guard inside logDebugResult skips the marshal entirely at the
 	// default Info level, which is where the per-cycle cost mattered.
 	logDebugResult(t.logger, "MTR result", "MTR", "mtr", t.result)
+}
+
+func (t *MTR) resolveHops(data *mtr.MtrResult, ttl time.Duration, lookupName, lookupASN func(string) string) {
+	if data == nil || (!t.reverseDNS && !t.asnLookup) {
+		return
+	}
+	for i := range data.Hops {
+		ip := data.Hops[i].AddressTo
+		if t.reverseDNS {
+			data.Hops[i].AddressName = t.lookupCached(&t.hopNames, ip, ttl, lookupName)
+		}
+		if t.asnLookup {
+			data.Hops[i].ASN = t.lookupCached(&t.hopASNs, ip, ttl, lookupASN)
+		}
+	}
+}
+
+func (t *MTR) lookupCached(cache *map[string]hopCacheEntry, ip string, ttl time.Duration, lookup func(string) string) string {
+	if ip == "" || net.ParseIP(ip) == nil {
+		return ""
+	}
+	t.RLock()
+	e, ok := (*cache)[ip]
+	t.RUnlock()
+	if ok && time.Now().Before(e.expires) {
+		return e.val
+	}
+	val := lookup(ip)
+	if val == "" && hopCacheMissTTL < ttl {
+		ttl = hopCacheMissTTL
+	}
+	t.Lock()
+	if *cache == nil {
+		*cache = make(map[string]hopCacheEntry)
+	}
+	(*cache)[ip] = hopCacheEntry{val: val, expires: time.Now().Add(ttl)}
+	t.Unlock()
+	return val
 }
 
 // mergeHops folds a fresh probe result into the target's cumulative
@@ -176,10 +233,20 @@ func (t *MTR) mergeHops(data *mtr.MtrResult) {
 		}
 		summary.AddressFrom = hop.AddressFrom
 		summary.AddressTo = hop.AddressTo
+		summary.AddressName = hop.AddressName
+		summary.ASN = hop.ASN
 		summary.Snt += hop.Snt
 		summary.SntTime += hop.SumTime
 		summary.SntFail += hop.SntFail
 		t.hopLastSeen[key] = t.cycle
+	}
+	now := time.Now()
+	for _, c := range []map[string]hopCacheEntry{t.hopNames, t.hopASNs} {
+		for ip, entry := range c {
+			if now.After(entry.expires) {
+				delete(c, ip)
+			}
+		}
 	}
 	// seen <= cycle always holds, so the unsigned subtraction never underflows.
 	for key, seen := range t.hopLastSeen {

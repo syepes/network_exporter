@@ -7,9 +7,93 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/syepes/network_exporter/pkg/common"
+	"github.com/syepes/network_exporter/pkg/mtr"
 	"github.com/syepes/network_exporter/pkg/ping"
 	"github.com/syepes/network_exporter/pkg/tcp"
 )
+
+type fakeMTRMonitor struct {
+	name       string
+	reverseDNS bool
+	asnLookup  bool
+}
+
+func (f fakeMTRMonitor) ReverseDNS() bool { return f.reverseDNS }
+func (f fakeMTRMonitor) ASNLookup() bool  { return f.asnLookup }
+
+func (f fakeMTRMonitor) Snapshot() common.Snapshot[mtr.MtrResult] {
+	return common.Snapshot[mtr.MtrResult]{
+		Names: []string{f.name},
+		Metrics: map[string]*mtr.MtrResult{
+			f.name: {
+				DestAddr: "192.0.2.3",
+				Hops: []common.IcmpHop{
+					{TTL: 1, AddressTo: "192.0.2.1", AddressName: "router.example.net", ASN: "AS64512"},
+					{TTL: 2, AddressTo: "unknown"},
+				},
+				HopSummaryMap: map[string]*common.IcmpSummary{
+					"1_192.0.2.1": {AddressTo: "192.0.2.1", AddressName: "router.example.net", ASN: "AS64512"},
+					"2_unknown":   {AddressTo: "unknown"},
+				},
+			},
+		},
+	}
+}
+
+func TestMTRHopLabels(t *testing.T) {
+	cases := []struct {
+		name       string
+		reverseDNS bool
+		asnLookup  bool
+	}{
+		{name: "mtr_none", reverseDNS: false, asnLookup: false},
+		{name: "mtr_rdns", reverseDNS: true, asnLookup: false},
+		{name: "mtr_asn", reverseDNS: false, asnLookup: true},
+		{name: "mtr_both", reverseDNS: true, asnLookup: true},
+	}
+	for _, tc := range cases {
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(&MTR{Monitor: fakeMTRMonitor{name: tc.name, reverseDNS: tc.reverseDNS, asnLookup: tc.asnLookup}})
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, family := range families {
+			for _, metric := range family.Metric {
+				labels := map[string]string{}
+				for _, label := range metric.Label {
+					labels[label.GetName()] = label.GetValue()
+				}
+				name, hasName := labels["path_name"]
+				asn, hasASN := labels["path_asn"]
+				if !strings.HasPrefix(family.GetName(), "mtr_rtt_") {
+					if hasName || hasASN {
+						t.Fatalf("unexpected path_name/path_asn on %s", family.GetName())
+					}
+					continue
+				}
+				count++
+				wantPath, wantName, wantASN := "unknown", "", ""
+				if labels["ttl"] == "1" {
+					wantPath = "192.0.2.1"
+					if tc.reverseDNS {
+						wantName = "router.example.net"
+					}
+					if tc.asnLookup {
+						wantASN = "AS64512"
+					}
+				}
+				if labels["path"] != wantPath || hasName != tc.reverseDNS || name != wantName || hasASN != tc.asnLookup || asn != wantASN {
+					t.Fatalf("%s: unexpected %s labels: %v", tc.name, family.GetName(), labels)
+				}
+			}
+		}
+		if count != 2*(9+3) {
+			t.Fatalf("expected nine RTT values and three counters per hop, got %d series", count)
+		}
+	}
+}
 
 // gatherCount registers c on a normal (non-pedantic) registry, mirroring how
 // main.go wires the collectors, and returns the number of series with the given

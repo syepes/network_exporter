@@ -2,13 +2,78 @@ package mtr
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/syepes/network_exporter/pkg/common"
 	"github.com/syepes/network_exporter/pkg/icmp"
 	"github.com/syepes/network_exporter/pkg/tcp"
 )
+
+// reverseLookupTimeout bounds a single hop lookup so an unresponsive resolver
+// cannot stall a probe.
+const reverseLookupTimeout = 2 * time.Second
+
+// ReverseLookupAddr returns the first PTR name for addr without the trailing
+// dot. It returns "" when the lookup fails or has no result.
+func ReverseLookupAddr(addr string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), reverseLookupTimeout)
+	defer cancel()
+	names, err := net.DefaultResolver.LookupAddr(ctx, addr)
+	if err != nil || len(names) == 0 {
+		return ""
+	}
+	return strings.TrimSuffix(names[0], ".")
+}
+
+// asnQueryDomain returns the Team Cymru DNS TXT query name for addr, or "" for
+// invalid or non-public IPs.
+func asnQueryDomain(addr string) string {
+	ip := net.ParseIP(addr)
+	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("%d.%d.%d.%d.origin.asn.cymru.com", ip4[3], ip4[2], ip4[1], ip4[0])
+	}
+	ip6 := ip.To16()
+	var b strings.Builder
+	for i := len(ip6) - 1; i >= 0; i-- {
+		fmt.Fprintf(&b, "%x.%x.", ip6[i]&0x0f, ip6[i]>>4)
+	}
+	b.WriteString("origin6.asn.cymru.com")
+	return b.String()
+}
+
+// parseASNTXT extracts the first ASN from a Team Cymru TXT record
+// ("ASN | Prefix | CC | Registry | Allocated") formatted as "AS<num>".
+func parseASNTXT(txt string) string {
+	first, _, _ := strings.Cut(txt, "|")
+	fields := strings.Fields(first)
+	if len(fields) == 0 {
+		return ""
+	}
+	return "AS" + fields[0]
+}
+
+// LookupASN returns the origin ASN (e.g. "AS15169") for addr via Team Cymru DNS
+// TXT lookup, or "" when the lookup fails or addr is not a public IP.
+func LookupASN(addr string) string {
+	query := asnQueryDomain(addr)
+	if query == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reverseLookupTimeout)
+	defer cancel()
+	txts, err := net.DefaultResolver.LookupTXT(ctx, query)
+	if err != nil || len(txts) == 0 {
+		return ""
+	}
+	return parseASNTXT(txts[0])
+}
 
 // Mtr Return traceroute object
 func Mtr(addr string, srcAddr string, maxHops int, firstTTL int, count int, timeout time.Duration, icmpID int, payloadSize int, protocol string, port string, ipv6 bool) (*MtrResult, error) {

@@ -18,6 +18,8 @@ mtr:
   payload_size: 56  # Optional: ICMP payload size in bytes (default: 56, range: 4-1472)
   protocol: icmp    # Optional: Protocol for traceroute - "icmp" or "tcp" (default: icmp)
   tcp_port: 80      # Optional: Default port for TCP traceroute (default: 80)
+  reverse_dns: false # Optional: Add path_name to MTR hop metrics (default: false)
+  asn_lookup: false  # Optional: Add path_asn to MTR hop metrics (default: false)
 
 tcp:
   interval: 3s
