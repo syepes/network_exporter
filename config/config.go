@@ -219,6 +219,12 @@ func (sc *SafeConfig) ReloadConfig(logger *slog.Logger, confFile string, confFil
 		}
 		defer resp.Body.Close()
 
+		// The body of an error page is often valid YAML ("404: Not Found") and
+		// would load as a config without any target.
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return fmt.Errorf("fetching config file: unexpected HTTP status %s", resp.Status)
+		}
+
 		data, err = io.ReadAll(resp.Body)
 		if err != nil {
 			return fmt.Errorf("reading config file: %s", err)

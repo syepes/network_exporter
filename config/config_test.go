@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -267,6 +269,42 @@ func TestReloadConfigUnderscoreName(t *testing.T) {
 	for _, want := range []string{"cloudflare-dns0_1", "a_b_c"} {
 		if !got[want] {
 			t.Fatalf("expected target name %q to be preserved verbatim, targets: %v", want, got)
+		}
+	}
+}
+
+// TestReloadConfigHTTPErrorStatus ensures that an HTTP error answer is reported
+// and keeps the loaded config, also when its body parses as YAML.
+func TestReloadConfigHTTPErrorStatus(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	status, body := http.StatusOK, "targets:\n  - name: gw\n    host: 192.0.2.1\n    type: ICMP\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+
+	sc := &SafeConfig{Cfg: &Config{}}
+	if err := sc.ReloadConfig(logger, srv.URL, nil); err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusNotFound, "404: Not Found"},
+		{http.StatusUnauthorized, `{"message": "401 Unauthorized"}`},
+		{http.StatusServiceUnavailable, ""},
+	} {
+		status, body = tc.status, tc.body
+		err := sc.ReloadConfig(logger, srv.URL, nil)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprint(tc.status)) {
+			t.Errorf("status %d: got error %v, want one that names the status", tc.status, err)
+		}
+		if n := len(sc.Cfg.Targets); n != 1 {
+			t.Errorf("status %d: %d targets left, want 1", tc.status, n)
 		}
 	}
 }
