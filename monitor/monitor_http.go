@@ -134,7 +134,8 @@ func (p *HTTPGet) AddTargetDelayed(name string, urlStr string, srcAddr string, p
 	return nil
 }
 
-// DelTargets deletes/stops the removed targets from the configuration
+// DelTargets deletes/stops the targets that were removed from the configuration
+// or have other settings there; AddTargets starts the latter again
 func (p *HTTPGet) DelTargets() {
 	p.logger.Debug("Current Targets", "type", "HTTPGet", "func", "DelTargets", "count", len(p.targets), "configured", countTargets(p.sc, "HTTPGet"))
 
@@ -148,6 +149,11 @@ func (p *HTTPGet) DelTargets() {
 	targetConfigTmp := []string{}
 	for _, v := range p.sc.Cfg.Targets {
 		if v.Type == "HTTPGet" {
+			// The target holds the URL in its parsed form
+			dURL, err := url.ParseRequestURI(v.Host)
+			if t, found := p.targets[v.Name]; found && err == nil && !t.SameConfig(dURL.String(), v.SourceIp, v.Proxy, v.Labels.Kv) {
+				continue
+			}
 			targetConfigTmp = common.AppendIfMissing(targetConfigTmp, v.Name)
 		}
 	}

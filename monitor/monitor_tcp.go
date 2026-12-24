@@ -147,7 +147,8 @@ func (p *TCPPort) AddTargetDelayed(name string, host string, ip string, srcAddr 
 	return nil
 }
 
-// DelTargets deletes/stops the removed targets from the configuration
+// DelTargets deletes/stops the targets that were removed from the configuration
+// or have other settings there; AddTargets starts the latter again
 func (p *TCPPort) DelTargets() {
 	p.logger.Debug("Current Targets", "type", "TCP", "func", "DelTargets", "count", len(p.targets), "configured", countTargets(p.sc, "TCP"))
 
@@ -171,6 +172,9 @@ func (p *TCPPort) DelTargets() {
 				p.logger.Warn("Skipping resolve target", "type", "TCP", "func", "DelTargets", "host", v.Host, "name", v.Name, "err", err)
 			}
 			for _, ipAddr := range ipAddrs {
+				if t, found := p.targets[v.Name+" "+ipAddr]; found && !t.SameConfig(conn[0], conn[1], v.SourceIp, v.Labels.Kv) {
+					continue
+				}
 				targetConfigTmp = common.AppendIfMissing(targetConfigTmp, v.Name+" "+ipAddr)
 			}
 		}

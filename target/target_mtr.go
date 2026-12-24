@@ -2,6 +2,7 @@ package target
 
 import (
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"strconv"
@@ -315,4 +316,11 @@ func (t *MTR) Labels() map[string]string {
 	t.RLock()
 	defer t.RUnlock()
 	return t.labels
+}
+
+// SameConfig reports whether the target already runs with these settings
+func (t *MTR) SameConfig(port string, srcAddr string, labels map[string]string) bool {
+	t.RLock()
+	defer t.RUnlock()
+	return t.port == port && t.srcAddr == srcAddr && maps.Equal(t.labels, labels)
 }
