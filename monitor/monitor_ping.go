@@ -133,7 +133,8 @@ func (p *PING) AddTargetDelayed(name string, host string, ip string, srcAddr str
 	return nil
 }
 
-// DelTargets deletes/stops the removed targets from the configuration
+// DelTargets deletes/stops the targets that were removed from the configuration
+// or have other settings there; AddTargets starts the latter again
 func (p *PING) DelTargets() {
 	p.logger.Debug("Current Targets", "type", "ICMP", "func", "DelTargets", "count", len(p.targets), "configured", countTargets(p.sc, "ICMP"))
 
@@ -152,6 +153,9 @@ func (p *PING) DelTargets() {
 				p.logger.Warn("Skipping resolve target", "type", "ICMP", "func", "DelTargets", "host", v.Host, "name", v.Name, "err", err)
 			}
 			for _, ipAddr := range ipAddrs {
+				if t, found := p.targets[v.Name+" "+ipAddr]; found && !t.SameConfig(v.Host, v.SourceIp, v.Labels.Kv) {
+					continue
+				}
 				targetConfigTmp = common.AppendIfMissing(targetConfigTmp, v.Name+" "+ipAddr)
 			}
 		}

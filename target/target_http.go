@@ -2,6 +2,7 @@ package target
 
 import (
 	"log/slog"
+	"maps"
 	"os"
 	"sync"
 	"time"
@@ -155,4 +156,11 @@ func (t *HTTPGet) Labels() map[string]string {
 	t.RLock()
 	defer t.RUnlock()
 	return t.labels
+}
+
+// SameConfig reports whether the target already runs with these settings
+func (t *HTTPGet) SameConfig(url string, srcAddr string, proxy string, labels map[string]string) bool {
+	t.RLock()
+	defer t.RUnlock()
+	return t.url == url && t.srcAddr == srcAddr && t.proxy == proxy && maps.Equal(t.labels, labels)
 }

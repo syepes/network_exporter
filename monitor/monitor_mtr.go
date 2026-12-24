@@ -129,17 +129,7 @@ func (p *MTR) AddTarget(name string, host string, srcAddr string, labels map[str
 func (p *MTR) AddTargetDelayed(name string, host string, srcAddr string, labels map[string]string, startupDelay time.Duration) (err error) {
 	p.logger.Info("Adding Target", "type", "MTR", "func", "AddTargetDelayed", "name", name, "host", host, "delay", startupDelay)
 
-	// Parse port from host if specified (for TCP protocol)
-	targetHost := host
-	targetPort := p.tcpPort // Use default port from config
-	if p.protocol == "tcp" && strings.Contains(host, ":") {
-		// Extract port from host string (e.g., "example.com:443")
-		parts := strings.Split(host, ":")
-		if len(parts) == 2 {
-			targetHost = parts[0]
-			targetPort = parts[1]
-		}
-	}
+	targetHost, targetPort := p.splitHostPort(host)
 
 	// Resolve hostnames before taking the lock so a slow DNS lookup does not stall
 	// concurrent scrapes/reloads that need p.mtx; the lock only guards the map
@@ -161,7 +151,19 @@ func (p *MTR) AddTargetDelayed(name string, host string, srcAddr string, labels 
 	return nil
 }
 
-// DelTargets deletes/stops the removed targets from the configuration
+// splitHostPort returns the port given in host (for TCP protocol, e.g.
+// "example.com:443"), or the default port from the config
+func (p *MTR) splitHostPort(host string) (string, string) {
+	if p.protocol == "tcp" {
+		if parts := strings.Split(host, ":"); len(parts) == 2 {
+			return parts[0], parts[1]
+		}
+	}
+	return host, p.tcpPort
+}
+
+// DelTargets deletes/stops the targets that were removed from the configuration
+// or have other settings there; AddTargets starts the latter again
 func (p *MTR) DelTargets() {
 	p.logger.Debug("Current Targets", "type", "MTR", "func", "DelTargets", "count", len(p.targets), "configured", countTargets(p.sc, "MTR"))
 
@@ -175,6 +177,10 @@ func (p *MTR) DelTargets() {
 	targetConfigTmp := []string{}
 	for _, v := range p.sc.Cfg.Targets {
 		if v.Type == "MTR" || v.Type == "ICMP+MTR" {
+			_, port := p.splitHostPort(v.Host)
+			if t, found := p.targets[v.Name]; found && !t.SameConfig(port, v.SourceIp, v.Labels.Kv) {
+				continue
+			}
 			targetConfigTmp = common.AppendIfMissing(targetConfigTmp, v.Name)
 		}
 	}
@@ -221,10 +227,11 @@ func (p *MTR) CheckActiveTargets() (err error) {
 
 	for targetName, targetIp := range targetActiveTmp {
 		for _, target := range p.sc.Cfg.Targets {
-			if target.Name != targetName {
+			if target.Name != targetName || (target.Type != "MTR" && target.Type != "ICMP+MTR") {
 				continue
 			}
-			ipAddrs, err := p.resolver.Resolve(context.Background(), target.Host, p.ipv6)
+			targetHost, _ := p.splitHostPort(target.Host)
+			ipAddrs, err := p.resolver.Resolve(context.Background(), targetHost, p.ipv6)
 			if err != nil || len(ipAddrs) == 0 {
 				return err
 			}
